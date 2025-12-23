@@ -19,6 +19,7 @@ import android.animation.AnimationHandler
 import android.content.Context
 import android.content.res.Resources
 import android.graphics.Bitmap
+import android.os.Handler
 import android.os.Handler_Delegate
 import android.os.SystemClock_Delegate
 import android.util.AttributeSet
@@ -32,7 +33,12 @@ import android.view.ViewGroup
 import androidx.activity.setViewTreeOnBackPressedDispatcherOwner
 import androidx.annotation.LayoutRes
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Recomposer
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.InternalComposeUiApi
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.WindowRecomposerPolicy
+import androidx.compose.ui.platform.createLifecycleAwareWindowRecomposer
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.setViewTreeLifecycleOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
@@ -79,7 +85,9 @@ import java.awt.image.BufferedImage
 import java.util.Date
 import java.util.EnumSet
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.android.asCoroutineDispatcher
 
+@OptIn(InternalComposeUiApi::class, ExperimentalComposeUiApi::class)
 class Paparazzi @JvmOverloads constructor(
   private val environment: Environment = detectEnvironment(),
   private val deviceConfig: DeviceConfig = DeviceConfig.NEXUS_5,
@@ -286,11 +294,24 @@ class Paparazzi @JvmOverloads constructor(
           // Initialize the choreographer at time=0.
         }
 
+        // The consumer may not have compose runtime on the classpath, so we don't reference the type.
+        var recomposer: Any? = null
+
         if (hasComposeRuntime) {
           // During onAttachedToWindow, AbstractComposeView will attempt to resolve its parent's
           // CompositionContext, which requires first finding the "content view", then using that
           // to find a root view with a ViewTreeLifecycleOwner
           viewGroup.id = android.R.id.content
+
+          // By default, Compose UI uses its own implementation of CoroutineDispatcher, `AndroidUiDispatcher`.
+          // Since this dispatcher does not provide its own implementation of Delay, it will default to using DefaultDelay which runs
+          // async to our test Handler. By initializing Recomposer with Dispatchers.Main, Delay will now be backed by our test Handler,
+          // synchronizing expected behavior.
+          WindowRecomposerPolicy.setFactory {
+            val windowRecomposer = it.createLifecycleAwareWindowRecomposer(MAIN_DISPATCHER)
+            recomposer = windowRecomposer
+            return@setFactory windowRecomposer
+          }
         }
 
         if (hasLifecycleOwnerRuntime) {
@@ -310,11 +331,38 @@ class Paparazzi @JvmOverloads constructor(
         viewGroup.addView(modifiedView)
         for (frame in 0 until frameCount) {
           val nowNanos = (startNanos + (frame * 1_000_000_000.0 / fps)).toLong()
+          // If we have pendingTasks run recomposer to ensure we get the correct frame.
+          var hasPendingWork = false
           withTime(nowNanos) {
             val result = renderSession.render(true)
             if (result.status == ERROR_UNKNOWN) {
               throw result.exception
             }
+
+
+            if (hasComposeRuntime && recomposer != null) {
+              // If we have pending tasks, we need to trigger it within the context of the first frame.
+              if (frame == 0 && (recomposer as Recomposer).hasPendingWork) {
+                hasPendingWork = true
+              }
+            }
+
+
+          if (hasPendingWork) {
+            withTime(nowNanos) {
+              val result = renderSession.render(true)
+              if (result.status == ERROR_UNKNOWN) {
+                throw result.exception
+              }
+            }
+
+            val recomposerInstance = recomposer as Recomposer
+            if (recomposerInstance.hasPendingWork) {
+              logger.warning(
+                "Pending work detected. This may cause unexpected results in your generated snapshots. ${recomposerInstance.changeCount}"
+              )
+            }
+          }
 
             val image = bridgeRenderSession.image
             if (validateAccessibility) {
@@ -358,7 +406,7 @@ class Paparazzi @JvmOverloads constructor(
         RenderAction.getCurrentContext().sessionInteractiveData.choreographerCallbacks
       choreographerCallbacks.execute(currentTimeMs, Bridge.getLog())
 
-      block()
+      return block()
     } catch (e: Throwable) {
       Bridge.getLog().error("broken", "Failed executing Choreographer#doFrame", e, null, null)
       throw e
@@ -627,6 +675,10 @@ class Paparazzi @JvmOverloads constructor(
 
     private val isVerifying: Boolean =
       System.getProperty("paparazzi.test.verify")?.toBoolean() == true
+
+    private val MAIN_DISPATCHER by lazy {
+      Handler.getMain().asCoroutineDispatcher("Paparazzi-Main")
+    }
 
     private val hasComposeRuntime: Boolean = isPresentInClasspath(
       "androidx.compose.runtime.snapshots.SnapshotKt",
